@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
+import * as bea from "../src/bea.js";
 import { buildAreaCountyRows, buildAreaYearMatrix } from "../src/excel.js";
 import { buildGeographyCountyRows } from "../web/geography-tools.js";
 
@@ -23,7 +24,7 @@ function makeElement() {
   };
 }
 
-function loadPage() {
+function loadPage(fetch = async () => ({ ok: false, status: 503 })) {
   const nodes = new Map();
   const document = {
     documentElement: {},
@@ -36,7 +37,10 @@ function loadPage() {
   };
   let workbook;
   const sandbox = {
+    ...bea,
+    AbortController,
     document,
+    fetch,
     window: { navigator: { language: "en-US" }, localStorage: { getItem() {}, setItem() {} }, clearTimeout() {}, setTimeout() {} },
     metroDataset: { areas: fixtures.filter((area) => area.type === "msa") },
     stateDataset: { areas: fixtures.filter((area) => area.type === "state") },
@@ -63,7 +67,7 @@ function loadPage() {
     .replaceAll("import.meta.env", "({})")
     .replace('await import("xlsx")', "await Promise.resolve(XLSXMock)")
     .split('elements.form.addEventListener("submit"')[0];
-  vm.runInContext(`${source}\nthis.page = { state, elements, i18n, getAreaName, getAreaDetail, buildResultAreas, renderSearchResults, renderPreview, applyLanguage, exportExcel };`, sandbox);
+  vm.runInContext(`${source}\nthis.page = { state, elements, i18n, getAreaName, getAreaDetail, buildResultAreas, renderSearchResults, renderPreview, applyLanguage, exportExcel, syncYearControls, buildQueryParameters, runQuery };`, sandbox);
   return { ...sandbox.page, getWorkbook: () => workbook };
 }
 
@@ -164,4 +168,89 @@ test("changing language relabels the selected search text without reopening the 
   page.applyLanguage("en");
   assert.equal(page.elements.areaSearch.value, "new");
   assert.equal(page.elements.selectionName.textContent, "New York");
+});
+
+function beaResponse(results) {
+  return { ok: true, json: async () => ({ BEAAPI: { Results: results } }) };
+}
+
+function waitForYearOptions() {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
+test("new BEA years populate the dropdown for each table and drive NIPA recent queries", async () => {
+  const requests = [];
+  let resolveRegional;
+  const regionalResponse = new Promise((resolve) => { resolveRegional = resolve; });
+  const page = loadPage(async (url) => {
+    const parameters = new URL(url, "https://example.test").searchParams;
+    requests.push(parameters);
+    if (parameters.get("DATASETNAME") === "REGIONAL") return regionalResponse;
+    return beaResponse({ ParamValue: [
+      { TableName: "T10105", FirstAnnualYear: "1929", LastAnnualYear: "2026", LastQuarterlyYear: "2027" },
+      { TableName: "T80105", FirstQuarterlyYear: "1947", LastQuarterlyYear: "2027" },
+      { TableName: "T80106", FirstQuarterlyYear: "2002", LastQuarterlyYear: "2028" },
+    ] });
+  });
+  const { geographyLevel, tableName, frequency, lineCode, year } = page.elements;
+  geographyLevel.value = "city";
+  tableName.value = "CAINC1";
+  page.syncYearControls();
+
+  geographyLevel.value = "country";
+  frequency.value = "A";
+  page.syncYearControls();
+  await waitForYearOptions();
+  assert.equal(year.children[3].value, "2026");
+
+  resolveRegional(beaResponse({ ParamValue: [
+    { Key: "2000" }, { Key: "2024" }, { Key: "2025" }, { Key: "2025" }, { Key: "ALL" },
+  ] }));
+  await waitForYearOptions();
+  assert.equal(year.children[3].value, "2026");
+
+  frequency.value = "Q";
+  page.syncYearControls();
+  assert.equal(year.children[3].value, "2027");
+  lineCode.value = "real";
+  page.syncYearControls();
+  assert.equal(year.children[3].value, "2028");
+  year.value = "LAST5";
+  assert.equal(page.buildQueryParameters([]).YEAR, "2024,2025,2026,2027,2028");
+  year.value = "LAST10";
+  assert.equal(page.buildQueryParameters([]).YEAR, "2019,2020,2021,2022,2023,2024,2025,2026,2027,2028");
+
+  geographyLevel.value = "city";
+  page.syncYearControls();
+  assert.deepEqual(year.children.slice(3).map((option) => option.value), ["2025", "2024"]);
+  assert.equal(page.buildQueryParameters(["36061"]).YEAR, "LAST10");
+  assert.equal(requests.length, 2);
+  assert.equal(requests[0].get("TARGETPARAMETER"), "YEAR");
+  assert.equal(requests[0].get("TABLENAME"), "CAINC1");
+  assert.equal(requests[1].get("PARAMETERNAME"), "YEAR");
+});
+
+test("a NIPA recent-years query uses the latest data when year metadata fails", async () => {
+  const page = loadPage(async (url) => {
+    const parameters = new URL(url, "https://example.test").searchParams;
+    if (parameters.get("METHOD") !== "GETDATA") return { ok: false, status: 503 };
+    assert.equal(parameters.get("YEAR"), "ALL");
+    return beaResponse({ Data: Array.from({ length: 7 }, (_, index) => ({
+      LineNumber: "1",
+      LineDescription: "Gross domestic product",
+      TimePeriod: `${2021 + index}Q1`,
+      DataValue: "123.5",
+    })) });
+  });
+  const { geographyLevel, frequency, year } = page.elements;
+  geographyLevel.value = "country";
+  frequency.value = "Q";
+  page.syncYearControls();
+  await waitForYearOptions();
+  year.value = "LAST5";
+  await page.runQuery();
+  assert.equal(page.state.status, "success", page.state.errorMessage);
+  assert.deepEqual(Array.from(page.state.aggregated, (row) => row.year), [
+    "2023Q1", "2024Q1", "2025Q1", "2026Q1", "2027Q1",
+  ]);
 });

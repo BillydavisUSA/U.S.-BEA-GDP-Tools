@@ -12,22 +12,28 @@ import {
   isAggregatedGeographyLevel,
 } from "./geography-tools.js";
 import {
+  NIPA_RECENT_YEARS,
   buildBeaUrl,
   buildNipaRequestParameters,
   buildRequestParameters,
+  buildYearMetadataParameters,
   chunkValues,
   collectAreaFips,
   filterRecordsForTable,
+  getAvailableYears,
   mapCountryGdpRecords,
   mapStateRecords,
   parseBeaPayload,
+  parseYearMetadata,
   sanitizeFilename,
+  yearRange,
 } from "../src/bea.js";
 
 const API_ENDPOINT = "/api/bea";
 const API_BATCH_SIZE = 75;
 const API_CONCURRENCY = 3;
 const PREVIEW_LIMIT = 5;
+const yearMetadataRequests = new Map();
 const i18n = createI18n();
 const t = (key, parameters) => i18n.t(key, parameters);
 const cityDataset = Object.freeze({
@@ -92,8 +98,6 @@ const TABLE_CONFIG = Object.freeze({
   NIPA_GDP: Object.freeze({
     labelKey: "measure.gdp",
     filename: "BEA_United_States_GDP",
-    firstYear: 1929,
-    lastYear: 2025,
     defaultLineCode: "current",
     lineCodes: Object.freeze([
       Object.freeze({ value: "current", labelKey: "measure.currentGdp" }),
@@ -537,16 +541,61 @@ function syncFrequencyControls() {
 }
 
 function syncYearControls() {
-  const config = elements.geographyLevel.value === "country"
-    ? getCountryTableSelection()
-    : getTableConfig();
+  const config = getYearConfig();
+  const metadata = loadYearMetadata(config);
+  const years = getAvailableYears(metadata.values, config);
+  renderYearControls(years, config);
+  if (metadata.values.length) return;
+
+  metadata.ready.then((values) => {
+    const current = getYearConfig();
+    if (current.tableName === config.tableName && current.frequency === config.frequency) {
+      renderYearControls(getAvailableYears(values, config), config);
+    }
+  });
+}
+
+function getYearConfig() {
+  if (elements.geographyLevel.value === "country") return getCountryTableSelection();
+  const tableName = elements.tableName.value;
+  return { tableName, ...getTableConfig(tableName) };
+}
+
+// Cache successful lookups for the page. All four NIPA tables share one request.
+function loadYearMetadata(config) {
+  const url = buildBeaUrl(buildYearMetadataParameters(config), API_ENDPOINT);
+  const cached = yearMetadataRequests.get(url);
+  if (cached) return cached;
+
+  const request = { values: [] };
+  request.ready = fetch(url, { headers: { Accept: "application/json" } })
+    .then((response) => {
+      if (!response.ok) throw new Error(t("error.http", { status: response.status }));
+      return response.json();
+    })
+    .then((payload) => {
+      request.values = parseYearMetadata(payload);
+      return request.values;
+    })
+    .catch(() => {
+      yearMetadataRequests.delete(url);
+      return [];
+    });
+  yearMetadataRequests.set(url, request);
+  return request;
+}
+
+function renderYearControls(years, { firstYear, lastYear }) {
   const previous = elements.year.value || "ALL";
+  const allYears = years.length
+    ? t("measure.allYears", { first: years.at(-1), last: years[0] })
+    : t("measure.allYearsUnbounded");
   const choices = [
-    ["ALL", t("measure.allYears", { first: config.firstYear, last: config.lastYear })],
+    ["ALL", allYears],
     ["LAST5", t("measure.latest5")],
     ["LAST10", t("measure.latest10")],
   ];
-  for (let year = config.lastYear; year >= config.firstYear; year -= 1) {
+  for (const year of years.length ? years : yearRange(firstYear, lastYear)) {
     choices.push([String(year), String(year)]);
   }
   elements.year.replaceChildren(...choices.map(([value, label]) => {
@@ -578,12 +627,13 @@ function validateQuery() {
 function buildQueryParameters(fips) {
   if (elements.geographyLevel.value === "country") {
     const table = getCountryTableSelection();
+    const years = getAvailableYears(loadYearMetadata(table).values, table);
     return buildNipaRequestParameters({
       tableName: table.tableName,
       frequency: table.frequency,
       year: elements.year.value,
-      firstYear: table.firstYear,
-      lastYear: table.lastYear,
+      firstYear: years.at(-1),
+      lastYear: years[0],
     });
   }
   return buildRequestParameters({
@@ -648,10 +698,16 @@ function renderResultSummary() {
 }
 
 function showResults(parsedBatches, parameters, areas, queryContext) {
-  const records = filterRecordsForTable(
+  let records = filterRecordsForTable(
     parsedBatches.flatMap((batch) => batch.records),
     parameters.TABLENAME,
   );
+  if (queryContext?.recentYears) {
+    const recordYear = (record) => String(record.TimePeriod ?? "").trim().slice(0, 4);
+    const years = [...new Set(records.map(recordYear).filter((year) => /^\d{4}$/u.test(year)))];
+    const recentYears = new Set(years.sort().slice(-queryContext.recentYears));
+    records = records.filter((record) => recentYears.has(recordYear(record)));
+  }
   const level = elements.geographyLevel.value;
   const periods = [...new Set(records.map((record) => String(record.TimePeriod ?? "").trim()))];
   const aggregated = level === "country"
@@ -735,6 +791,7 @@ async function runQuery() {
     : level === "state" ? [fips] : chunkValues(fips, API_BATCH_SIZE);
   const queryContext = level === "country"
     ? {
+        recentYears: parameters.YEAR === "ALL" ? NIPA_RECENT_YEARS[elements.year.value] : undefined,
         cumulativeQuarterly:
           elements.frequency.value === "Q"
           && elements.quarterlyMode.value === "cumulative",

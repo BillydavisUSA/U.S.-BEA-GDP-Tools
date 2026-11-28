@@ -101,11 +101,13 @@ export function buildRequestParameters(input) {
   };
 }
 
+export const NIPA_RECENT_YEARS = Object.freeze({ LAST5: 5, LAST10: 10 });
+
 export function expandNipaYearSelection(value, firstYear, lastYear) {
   const selection = String(value || "ALL").toUpperCase();
-  if (!["LAST5", "LAST10"].includes(selection)) return selection;
+  const count = NIPA_RECENT_YEARS[selection];
+  if (!count) return selection;
 
-  const count = selection === "LAST5" ? 5 : 10;
   const first = Number(firstYear);
   const last = Number(lastYear);
   if (!Number.isInteger(first) || !Number.isInteger(last) || first > last) return "ALL";
@@ -132,6 +134,47 @@ export function buildNipaRequestParameters(input) {
   };
 }
 
+export function buildYearMetadataParameters({ tableName, frequency }) {
+  return frequency
+    ? {
+        METHOD: "GETPARAMETERVALUES",
+        DATASETNAME: "NIPA",
+        PARAMETERNAME: "YEAR",
+        RESULTFORMAT: DEFAULT_PARAMETERS.RESULTFORMAT,
+      }
+    : {
+        METHOD: "GETPARAMETERVALUESFILTERED",
+        DATASETNAME: "REGIONAL",
+        TARGETPARAMETER: "YEAR",
+        TABLENAME: tableName,
+        RESULTFORMAT: DEFAULT_PARAMETERS.RESULTFORMAT,
+      };
+}
+
+export function yearRange(firstYear, lastYear) {
+  const first = Number(firstYear);
+  const last = Number(lastYear);
+  if (!Number.isInteger(first) || !Number.isInteger(last) || first < 1000 || last > 9999 || first > last) {
+    return [];
+  }
+  return Array.from({ length: last - first + 1 }, (_, index) => last - index);
+}
+
+export function getAvailableYears(values, { tableName, frequency, firstYear = 1000 }) {
+  if (frequency) {
+    const table = values.find((value) => value?.TableName === tableName);
+    const period = frequency === "Q" ? "Quarterly" : "Annual";
+    return yearRange(table?.[`First${period}Year`], table?.[`Last${period}Year`]);
+  }
+
+  const years = values
+    .map((value) => String(value?.Key ?? "").trim())
+    .filter((value) => /^\d{4}$/u.test(value))
+    .map(Number)
+    .filter((year) => year >= firstYear);
+  return [...new Set(years)].sort((a, b) => b - a);
+}
+
 /** Apply the supported year range for a BEA table before aggregation/export. */
 export function filterRecordsForTable(records, tableName) {
   const minimumYear = TABLE_RULES[String(tableName ?? "").toUpperCase()]?.minimumYear;
@@ -152,7 +195,8 @@ export function buildBeaUrl(parameters, endpoint) {
 
 function toResultObject(results) {
   if (Array.isArray(results)) {
-    return results.find((item) => item && (item.Data || item.Error)) ?? results[0] ?? {};
+    return results.find((item) => item && (item.Data || item.ParamValue || item.Error))
+      ?? results[0] ?? {};
   }
   return results ?? {};
 }
@@ -170,6 +214,15 @@ function getErrorMessage(error) {
     error.message ||
     "The BEA API returned an error."
   );
+}
+
+export function parseYearMetadata(payload) {
+  const results = toResultObject(payload?.BEAAPI?.Results);
+  const values = results.ParamValue;
+  if (!Array.isArray(values) || !values.length) {
+    throw new Error(getErrorMessage(results.Error) || "No BEA year metadata was returned.");
+  }
+  return values;
 }
 
 /** Extract data records and units from a BEA API response. */
